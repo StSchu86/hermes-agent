@@ -1049,6 +1049,17 @@ def init_agent(
         )
     except Exception as _tlg_err:
         _ra().logger.warning("Tool loop guardrail config ignored: %s", _tlg_err)
+    # Optional proactive model failover when the estimated remaining context
+    # window for the active model drops below a configured ratio.  The runtime
+    # helper uses the normal fallback_providers chain; this attribute only
+    # carries config.
+    _tbf_cfg = _agent_cfg.get("token_budget_failover", {})
+    agent._token_budget_failover_config = _tbf_cfg if isinstance(_tbf_cfg, dict) else {}
+    # Optional proactive provider quota/rate-limit failover. This uses
+    # provider-supplied x-ratelimit-* headers captured after API responses and
+    # is about account/provider quota buckets, not model context windows.
+    _qf_cfg = _agent_cfg.get("quota_failover", {})
+    agent._quota_failover_config = _qf_cfg if isinstance(_qf_cfg, dict) else {}
     # Cache only the derived auxiliary compression context override that is
     # needed later by the startup feasibility check.  Avoid exposing a
     # broad pseudo-public config object on the agent instance.

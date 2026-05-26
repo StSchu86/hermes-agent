@@ -957,12 +957,27 @@ def run_conversation(
         # the OpenAI SDK. Sanitizing here prevents the 3-retry cycle.
         _sanitize_messages_surrogates(api_messages)
 
-        # Calculate approximate request size for logging
+        # Calculate approximate request size for logging and runtime guardrails.
         total_chars = sum(len(str(msg)) for msg in api_messages)
         approx_tokens = estimate_messages_tokens_rough(api_messages)
         approx_request_tokens = estimate_request_tokens_rough(
             api_messages, tools=agent.tools or None
         )
+
+        # Optional proactive failover: if the estimated request would leave
+        # less than the configured remaining context budget for the active
+        # model, switch to the next fallback before making the API call and
+        # rebuild the request for that backend.
+        try:
+            from agent.token_budget_failover import maybe_activate_token_budget_failover
+            if maybe_activate_token_budget_failover(
+                agent,
+                approx_input_tokens=approx_request_tokens,
+                api_call_count=api_call_count,
+            ):
+                continue
+        except Exception as _tbf_err:
+            logger.warning("token_budget_failover check failed: %s", _tbf_err)
 
         _runtime_context_error = _ollama_context_limit_error(
             agent, approx_request_tokens

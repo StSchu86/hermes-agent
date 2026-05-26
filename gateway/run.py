@@ -1061,6 +1061,19 @@ logger = logging.getLogger(__name__)
 _AGENT_PENDING_SENTINEL = object()
 
 
+def _runtime_dict_from_resolved_provider(runtime: dict) -> dict:
+    """Normalize ``resolve_runtime_provider()`` output for AIAgent kwargs."""
+    return {
+        "api_key": runtime.get("api_key"),
+        "base_url": runtime.get("base_url"),
+        "provider": runtime.get("provider"),
+        "api_mode": runtime.get("api_mode"),
+        "command": runtime.get("command"),
+        "args": list(runtime.get("args") or []),
+        "credential_pool": runtime.get("credential_pool"),
+    }
+
+
 def _resolve_runtime_agent_kwargs() -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
 
@@ -1093,15 +1106,7 @@ def _resolve_runtime_agent_kwargs() -> dict:
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
-    return {
-        "api_key": runtime.get("api_key"),
-        "base_url": runtime.get("base_url"),
-        "provider": runtime.get("provider"),
-        "api_mode": runtime.get("api_mode"),
-        "command": runtime.get("command"),
-        "args": list(runtime.get("args") or []),
-        "credential_pool": runtime.get("credential_pool"),
-    }
+    return _runtime_dict_from_resolved_provider(runtime)
 
 
 def _try_resolve_fallback_provider() -> dict | None:
@@ -2370,6 +2375,7 @@ class GatewayRunner:
                 "api_mode": override.get("api_mode"),
             }
             if override_runtime.get("api_key"):
+                override_runtime["_session_model_override"] = "1"
                 logger.debug(
                     "Session model override (fast): session=%s config_model=%s -> override_model=%s provider=%s",
                     resolved_session_key or "", model, override_model,
@@ -2402,6 +2408,7 @@ class GatewayRunner:
             model, runtime_kwargs = self._apply_session_model_override(
                 resolved_session_key, model, runtime_kwargs
             )
+            runtime_kwargs["_session_model_override"] = "1"
 
         # When the config has no model.default but a provider was resolved
         # (e.g. user ran `hermes auth add openai-codex` without `hermes model`),
@@ -2421,6 +2428,62 @@ class GatewayRunner:
 
         return model, runtime_kwargs
 
+    def _resolve_dynamic_model_route_runtime(
+        self,
+        *,
+        user_message: str,
+        model: str,
+        runtime_kwargs: dict,
+    ) -> tuple[str, dict, Optional[dict]]:
+        """Apply configured per-turn dynamic model routing before agent creation.
+
+        Manual `/model` session overrides win.  Otherwise, if
+        ``dynamic_model_routing.enabled`` is true, classify the inbound message
+        and resolve credentials for the target provider/model so the first
+        actual assistant call uses the selected runtime.
+        """
+        if runtime_kwargs.get("_session_model_override"):
+            return model, runtime_kwargs, None
+
+        cfg = _load_gateway_runtime_config()
+        try:
+            from agent.dynamic_model_routing import select_dynamic_model_route
+            from hermes_cli.profiles import get_active_profile_name
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+
+            profile = str(get_active_profile_name() or os.getenv("HERMES_PROFILE") or "")
+            decision = select_dynamic_model_route(user_message, cfg, profile=profile)
+            if decision is None:
+                return model, runtime_kwargs, None
+            if not decision.model or not decision.provider:
+                logger.warning("Dynamic model route incomplete: %s", decision)
+                return model, runtime_kwargs, None
+
+            runtime = resolve_runtime_provider(
+                requested=decision.provider,
+                target_model=decision.model,
+            )
+            routed_runtime = _runtime_dict_from_resolved_provider(runtime)
+            # Internal metadata is ignored when building AIAgent kwargs but can
+            # aid tests/logging before the route dict is returned.
+            routed_runtime["_dynamic_model_route"] = {
+                "tier": decision.tier,
+                "provider": decision.provider,
+                "model": decision.model,
+                "reason": decision.reason,
+            }
+            logger.info(
+                "Dynamic model route: tier=%s provider=%s model=%s reason=%s",
+                decision.tier,
+                decision.provider,
+                decision.model,
+                decision.reason,
+            )
+            return decision.model, routed_runtime, routed_runtime["_dynamic_model_route"]
+        except Exception as exc:
+            logger.warning("Dynamic model routing failed; keeping configured model %s: %s", model, exc)
+            return model, runtime_kwargs, None
+
     def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
         """Build the effective model/runtime config for a single turn.
 
@@ -2430,6 +2493,12 @@ class GatewayRunner:
         accordingly.
         """
         from hermes_cli.models import resolve_fast_mode_overrides
+
+        model, runtime_kwargs, dynamic_route = self._resolve_dynamic_model_route_runtime(
+            user_message=user_message,
+            model=model,
+            runtime_kwargs=runtime_kwargs,
+        )
 
         runtime = {
             "api_key": runtime_kwargs.get("api_key"),
@@ -2443,6 +2512,7 @@ class GatewayRunner:
         route = {
             "model": model,
             "runtime": runtime,
+            "dynamic_model_route": dynamic_route,
             "signature": (
                 model,
                 runtime["provider"],

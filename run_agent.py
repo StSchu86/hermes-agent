@@ -2002,6 +2002,11 @@ class AIAgent:
             state = parse_rate_limit_headers(headers, provider=self.provider)
             if state is not None:
                 self._rate_limit_state = state
+                try:
+                    from agent.quota_failover import maybe_activate_quota_failover
+                    maybe_activate_quota_failover(self, state)
+                except Exception:
+                    logger.exception("quota_failover check failed")
         except Exception:
             pass  # Never let header parsing break the agent loop
 

@@ -11,6 +11,7 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from gateway.config import load_gateway_config
 from hermes_cli.config import get_hermes_home
 from utils import atomic_json_write
 
@@ -51,6 +52,66 @@ def _session_entry_name(origin: Dict[str, Any]) -> str:
 
     topic_label = origin.get("chat_topic") or f"topic {thread_id}"
     return f"{base_name} / {topic_label}"
+
+
+def _configured_home_entry(platform_name: str, home: Any) -> Optional[Dict[str, Any]]:
+    chat_id = getattr(home, "chat_id", None)
+    if not chat_id:
+        return None
+
+    thread_id = getattr(home, "thread_id", None)
+    entry_id = f"{chat_id}:{thread_id}" if thread_id else str(chat_id)
+    name = getattr(home, "name", None) or str(chat_id)
+    if thread_id:
+        name = f"{name} / topic {thread_id}"
+
+    if platform_name == "telegram":
+        entry_type = "group" if str(chat_id).startswith("-") else "dm"
+    else:
+        entry_type = "channel"
+
+    return {
+        "id": entry_id,
+        "name": name,
+        "type": entry_type,
+        "thread_id": thread_id,
+    }
+
+
+def _merge_configured_home_channels(platforms: Dict[str, List[Dict[str, Any]]]) -> None:
+    try:
+        config = load_gateway_config()
+    except Exception as e:
+        logger.debug("Channel directory: failed to load gateway config for home channels: %s", e)
+        return
+
+    try:
+        platform_items = list(getattr(config, "platforms", {}).keys())
+    except Exception:
+        platform_items = []
+    if not platform_items:
+        try:
+            from gateway.config import Platform
+            platform_items = list(Platform)
+        except Exception:
+            platform_items = []
+
+    for platform in platform_items:
+        try:
+            platform_name = platform.value
+        except Exception:
+            platform_name = str(platform)
+        try:
+            home = config.get_home_channel(platform)
+        except Exception:
+            continue
+        entry = _configured_home_entry(platform_name, home)
+        if not entry:
+            continue
+        bucket = platforms.setdefault(platform_name, [])
+        if any(existing.get("id") == entry["id"] for existing in bucket):
+            continue
+        bucket.append(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +156,8 @@ async def build_channel_directory(adapters: Dict[Any, Any]) -> Dict[str, Any]:
                 platforms[entry.name] = _build_from_sessions(entry.name)
     except Exception:
         pass
+
+    _merge_configured_home_channels(platforms)
 
     directory = {
         "updated_at": datetime.now().isoformat(),

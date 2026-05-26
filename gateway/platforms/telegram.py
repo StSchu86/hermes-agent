@@ -879,6 +879,7 @@ class TelegramAdapter(BasePlatformAdapter):
         MAX_NETWORK_RETRIES = 10
         BASE_DELAY = 5
         MAX_DELAY = 60
+        IMMEDIATE_PROBE_TIMEOUT = 10
 
         self._polling_network_error_count += 1
         self._send_path_degraded = True
@@ -920,6 +921,16 @@ class TelegramAdapter(BasePlatformAdapter):
                 self.name, attempt,
             )
             self._polling_network_error_count = 0
+            try:
+                if self._app and getattr(self._app, "bot", None) is not None:
+                    await asyncio.wait_for(self._app.bot.get_me(), IMMEDIATE_PROBE_TIMEOUT)
+                    self._send_path_degraded = False
+            except Exception as probe_err:
+                logger.warning(
+                    "[%s] Immediate send-path probe after reconnect failed: %s",
+                    self.name,
+                    probe_err,
+                )
             # start_polling() returning is necessary but not sufficient:
             # PTB's Updater can be left in a state where `running` is True
             # but the underlying long-poll task is wedged on a stale httpx
@@ -1897,7 +1908,7 @@ class TelegramAdapter(BasePlatformAdapter):
 
             return SendResult(
                 success=True,
-                message_id=message_ids[0] if message_ids else None,
+                message_id=message_ids[-1] if message_ids else None,
                 raw_response={
                     "message_ids": message_ids,
                     "requested_thread_id": requested_thread_id,

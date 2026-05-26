@@ -173,3 +173,20 @@ def test_ttfb_disabled_via_env_zero(tmp_path, monkeypatch):
     resp = h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": "hi"})
     assert resp is sentinel
     assert "codex_ttfb_kill" not in closes
+
+
+def test_default_ttfb_scales_with_large_context(monkeypatch):
+    from agent import chat_completion_helpers as h
+
+    monkeypatch.delenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", raising=False)
+    assert h._codex_ttfb_timeout_seconds({"model": "gpt-5.5", "input": "x" * (10_000 * 4)}) == 45.0
+
+    timeout = h._codex_ttfb_timeout_seconds({"model": "gpt-5.5", "input": "x" * (58_000 * 4)})
+    assert 110 <= timeout <= 115
+
+
+def test_explicit_ttfb_env_overrides_context_scaling(monkeypatch):
+    from agent import chat_completion_helpers as h
+
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "30")
+    assert h._codex_ttfb_timeout_seconds({"model": "gpt-5.5", "input": "x" * (58_000 * 4)}) == 30.0

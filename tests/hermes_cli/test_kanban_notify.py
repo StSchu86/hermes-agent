@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import pytest
 
 from pathlib import Path
@@ -325,6 +326,68 @@ def test_dispatcher_tick_does_not_call_init_db(kanban_home, monkeypatch):
         "_kanban_notifier_watcher must not call _kb.init_db(board=slug) — "
         "see issue #21378."
     )
+
+
+@pytest.mark.asyncio
+async def test_notifier_disables_corrupt_board_without_traceback(kanban_home, monkeypatch, caplog):
+    """Corrupt board DBs should be disabled once instead of spamming logs every tick."""
+    import hermes_cli.kanban_db as _kb
+    from gateway.run import GatewayRunner
+    from gateway.config import Platform
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+
+    fake_adapter = MagicMock()
+    fake_adapter.send = AsyncMock()
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
+
+    corrupt_db = Path(kanban_home) / "kanban.db"
+    monkeypatch.setattr(
+        _kb,
+        "list_boards",
+        lambda include_archived=False: [{"slug": _kb.DEFAULT_BOARD, "db_path": str(corrupt_db)}],
+    )
+    monkeypatch.setattr(
+        _kb,
+        "read_board_metadata",
+        lambda slug: {"slug": slug, "db_path": str(corrupt_db)},
+    )
+    monkeypatch.setattr(_kb, "kanban_db_path", lambda board=None: corrupt_db)
+
+    calls = {"connect": 0, "to_thread": 0}
+
+    def _connect(*args, **kwargs):
+        calls["connect"] += 1
+        raise _kb.KanbanDbCorruptError(
+            corrupt_db,
+            corrupt_db.with_suffix(".bak"),
+            "sqlite refused to open file: database disk image is malformed",
+        )
+
+    async def _to_thread(fn, *args, **kwargs):
+        calls["to_thread"] += 1
+        result = fn(*args, **kwargs)
+        if calls["to_thread"] >= 4:
+            runner._running = False
+        return result
+
+    async def _sleep(_delay):
+        return None
+
+    monkeypatch.setattr(_kb, "connect", _connect)
+    monkeypatch.setattr("gateway.run.asyncio.to_thread", _to_thread)
+    monkeypatch.setattr("gateway.run.asyncio.sleep", _sleep)
+
+    with caplog.at_level(logging.ERROR, logger="gateway.run"):
+        await asyncio.wait_for(runner._kanban_notifier_watcher(interval=1), timeout=3.0)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("disabling notifications for this board" in msg for msg in messages) == 1
+    assert not any("cannot open board" in msg for msg in messages)
+    assert not any(record.exc_info for record in caplog.records)
+    assert calls["connect"] == 1
 
 
 @pytest.mark.asyncio

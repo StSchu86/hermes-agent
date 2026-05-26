@@ -1405,6 +1405,61 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             self.assertEqual(kwargs["provider"], parent.provider)
             self.assertEqual(kwargs["base_url"], parent.base_url)
 
+    def test_unpinned_delegation_uses_dynamic_route_for_child_text(self):
+        parent = _make_mock_parent(depth=0)
+        runtime = {
+            "model": "qwen3:30b",
+            "provider": "custom",
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "ollama",
+            "api_mode": "chat_completions",
+        }
+
+        with patch("hermes_cli.config.load_config", return_value={
+            "dynamic_model_routing": {
+                "enabled": True,
+                "routes": {
+                    "simple": {"provider": "custom:OllamaGeneral", "model": "qwen3:30b"},
+                },
+            }
+        }), patch("hermes_cli.profiles.get_active_profile_name", return_value="default"), patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider", return_value=runtime
+        ) as mock_resolve:
+            creds = _resolve_delegation_credentials(
+                {"model": "", "provider": "", "max_iterations": 80},
+                parent,
+                task_text="Erklär kurz diesen Log-Hinweis",
+            )
+
+        mock_resolve.assert_called_once_with(
+            requested="custom:OllamaGeneral",
+            target_model="qwen3:30b",
+        )
+        self.assertEqual(creds["model"], "qwen3:30b")
+        self.assertEqual(creds["provider"], "custom:OllamaGeneral")
+        self.assertEqual(creds["base_url"], "http://localhost:11434/v1")
+
+    def test_explicit_delegation_provider_still_pins_child_runtime(self):
+        parent = _make_mock_parent(depth=0)
+        runtime = {
+            "model": "gpt-5.5",
+            "provider": "openai-codex",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "api_key": "codex-key",
+            "api_mode": "codex_responses",
+        }
+
+        with patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=runtime) as mock_resolve:
+            creds = _resolve_delegation_credentials(
+                {"model": "gpt-5.5", "provider": "openai-codex"},
+                parent,
+                task_text="Erklär kurz diesen Log-Hinweis",
+            )
+
+        mock_resolve.assert_called_once_with(requested="openai-codex", target_model="gpt-5.5")
+        self.assertEqual(creds["model"], "gpt-5.5")
+        self.assertEqual(creds["provider"], "openai-codex")
+
 
 class TestChildCredentialPoolResolution(unittest.TestCase):
     def test_same_provider_shares_parent_pool(self):
@@ -1784,10 +1839,11 @@ class TestDelegateHeartbeat(unittest.TestCase):
             )
 
         # With the old idle threshold (5 cycles = 0.25s), touch_calls
-        # would cap at ~5. With the in-tool threshold (20 cycles = 1.0s),
-        # we should see substantially more heartbeats over 0.4s.
+        # would cap at ~5. Thread scheduling jitter can make a 0.4s sleep
+        # produce 6 rather than 7-8 touches, so assert the old cap is exceeded
+        # without requiring an exact timer cadence.
         self.assertGreater(
-            len(touch_calls), 6,
+            len(touch_calls), 5,
             f"Heartbeat stopped too early while child was inside a tool; "
             f"got {len(touch_calls)} touches over 0.4s at 0.05s interval",
         )

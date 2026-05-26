@@ -1054,6 +1054,31 @@ from gateway.whatsapp_identity import (
 logger = logging.getLogger(__name__)
 
 
+_KANBAN_DB_FINGERPRINT = tuple[str, int | None, int | None]
+
+
+def _kanban_board_db_fingerprint(kanban_db_module: Any, slug: str) -> _KANBAN_DB_FINGERPRINT:
+    path = kanban_db_module.kanban_db_path(slug)
+    try:
+        resolved = str(path.expanduser().resolve())
+    except Exception:
+        resolved = str(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return (resolved, None, None)
+    return (resolved, stat.st_mtime_ns, stat.st_size)
+
+
+def _is_corrupt_kanban_board_db_error(kanban_db_module: Any, exc: Exception) -> bool:
+    if isinstance(exc, getattr(kanban_db_module, "KanbanDbCorruptError", ())):
+        return True
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    msg = str(exc).lower()
+    return "file is not a database" in msg or "database disk image is malformed" in msg
+
+
 # Sentinel placed into _running_agents immediately when a session starts
 # processing, *before* any await.  Prevents a second message for the same
 # session from bypassing the "already running" guard during the async gap
@@ -4898,6 +4923,8 @@ class GatewayRunner:
             notifier_profile = self._active_profile_name()
             self._kanban_notifier_profile = notifier_profile
 
+        disabled_corrupt_boards: dict[str, _KANBAN_DB_FINGERPRINT] = {}
+
         # Initial delay so the gateway can finish wiring adapters.
         await asyncio.sleep(5)
 
@@ -4926,6 +4953,16 @@ class GatewayRunner:
                     for board_meta in boards:
                         slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
                         db_path = board_meta.get("db_path")
+                        fingerprint = _kanban_board_db_fingerprint(_kb, slug)
+                        disabled_fingerprint = disabled_corrupt_boards.get(slug)
+                        if disabled_fingerprint == fingerprint:
+                            continue
+                        if disabled_fingerprint is not None:
+                            logger.info(
+                                "kanban notifier: board %s database changed; retrying notifications",
+                                slug,
+                            )
+                            disabled_corrupt_boards.pop(slug, None)
                         try:
                             resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(_kb.kanban_db_path(slug).resolve())
                         except Exception:
@@ -4940,7 +4977,19 @@ class GatewayRunner:
                         try:
                             conn = _kb.connect(board=slug)
                         except Exception as exc:
-                            logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
+                            if _is_corrupt_kanban_board_db_error(_kb, exc):
+                                disabled_corrupt_boards[slug] = fingerprint
+                                logger.error(
+                                    "kanban notifier: board %s database %s is not a valid "
+                                    "SQLite database; disabling notifications for this board "
+                                    "until the file changes or the gateway restarts. Move "
+                                    "or restore the file, then run `hermes kanban init` if "
+                                    "you need a fresh board.",
+                                    slug,
+                                    fingerprint[0],
+                                )
+                            else:
+                                logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
                             continue
                         try:
                             # `connect()` runs the schema + idempotent migration
@@ -5473,28 +5522,7 @@ class GatewayRunner:
         HEALTH_WINDOW = 6
         bad_ticks = 0
         last_warn_at = 0
-        disabled_corrupt_boards: dict[str, tuple[str, int | None, int | None]] = {}
-
-        def _board_db_fingerprint(slug: str) -> tuple[str, int | None, int | None]:
-            path = _kb.kanban_db_path(slug)
-            try:
-                resolved = str(path.expanduser().resolve())
-            except Exception:
-                resolved = str(path)
-            try:
-                stat = path.stat()
-            except OSError:
-                return (resolved, None, None)
-            return (resolved, stat.st_mtime_ns, stat.st_size)
-
-        def _is_corrupt_board_db_error(exc: Exception) -> bool:
-            if not isinstance(exc, sqlite3.DatabaseError):
-                return False
-            msg = str(exc).lower()
-            return (
-                "file is not a database" in msg
-                or "database disk image is malformed" in msg
-            )
+        disabled_corrupt_boards: dict[str, _KANBAN_DB_FINGERPRINT] = {}
 
         def _tick_once_for_board(slug: str) -> "Optional[object]":
             """Run one dispatch_once for a specific board.
@@ -5506,7 +5534,7 @@ class GatewayRunner:
             connection handle or accidentally claim across each other.
             """
             conn = None
-            fingerprint = _board_db_fingerprint(slug)
+            fingerprint = _kanban_board_db_fingerprint(_kb, slug)
             disabled_fingerprint = disabled_corrupt_boards.get(slug)
             if disabled_fingerprint == fingerprint:
                 return None
@@ -5533,7 +5561,7 @@ class GatewayRunner:
                     stale_timeout_seconds=stale_timeout_seconds,
                 )
             except sqlite3.DatabaseError as exc:
-                if _is_corrupt_board_db_error(exc):
+                if _is_corrupt_kanban_board_db_error(_kb, exc):
                     disabled_corrupt_boards[slug] = fingerprint
                     logger.error(
                         "kanban dispatcher: board %s database %s is not a valid "
@@ -5547,7 +5575,19 @@ class GatewayRunner:
                     return None
                 logger.exception("kanban dispatcher: tick failed on board %s", slug)
                 return None
-            except Exception:
+            except Exception as exc:
+                if _is_corrupt_kanban_board_db_error(_kb, exc):
+                    disabled_corrupt_boards[slug] = fingerprint
+                    logger.error(
+                        "kanban dispatcher: board %s database %s is not a valid "
+                        "SQLite database; disabling dispatch for this board "
+                        "until the file changes or the gateway restarts. Move "
+                        "or restore the file, then run `hermes kanban init` if "
+                        "you need a fresh board.",
+                        slug,
+                        fingerprint[0],
+                    )
+                    return None
                 logger.exception("kanban dispatcher: tick failed on board %s", slug)
                 return None
             finally:
@@ -8900,6 +8940,7 @@ class GatewayRunner:
                     user_config=_load_gateway_config(),
                     platform_key=_platform_config_key(source.platform),
                     model=agent_result.get("model"),
+                    provider=agent_result.get("provider"),
                     context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
                     context_length=agent_result.get("context_length") or None,
                     cwd=os.environ.get("TERMINAL_CWD", ""),
@@ -14423,6 +14464,30 @@ class GatewayRunner:
                 )
                 return None
 
+            if platform == Platform.TELEGRAM:
+                try:
+                    from gateway.channel_directory import load_directory
+
+                    directory = load_directory()
+                    target_id = f"{chat_id}:{thread_id}" if thread_id else str(chat_id)
+                    telegram_ids = {
+                        str(entry.get("id"))
+                        for entry in directory.get("platforms", {}).get("telegram", [])
+                        if entry.get("id")
+                    }
+                    home = self.config.get_home_channel(platform)
+                    if home and home.chat_id:
+                        home_id = f"{home.chat_id}:{home.thread_id}" if home.thread_id else str(home.chat_id)
+                        telegram_ids.add(home_id)
+                    if telegram_ids and target_id not in telegram_ids:
+                        logger.warning(
+                            "Restart notification target skipped as unknown/stale for telegram:%s",
+                            target_id,
+                        )
+                        return None
+                except Exception as e:
+                    logger.debug("Restart notification target validation failed: %s", e)
+
             metadata = {"thread_id": thread_id} if thread_id else None
             result = await adapter.send(
                 str(chat_id),
@@ -15738,11 +15803,12 @@ class GatewayRunner:
             # Partial response — return what we got
         finally:
             # Finalize stream consumer
+            STREAM_FLUSH_TIMEOUT = 10.0
             if _stream_consumer:
                 _stream_consumer.finish()
             if stream_task:
                 try:
-                    await asyncio.wait_for(stream_task, timeout=5.0)
+                    await asyncio.wait_for(stream_task, timeout=STREAM_FLUSH_TIMEOUT)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     stream_task.cancel()
 
@@ -17137,6 +17203,7 @@ class GatewayRunner:
                 _output_toks = getattr(_agent, "session_completion_tokens", 0)
                 _context_length = getattr(_agent.context_compressor, "context_length", 0) or 0
             _resolved_model = getattr(_agent, "model", None) if _agent else None
+            _resolved_provider = getattr(_agent, "provider", None) if _agent else None
 
             if not final_response:
                 error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
@@ -17157,6 +17224,7 @@ class GatewayRunner:
                     "input_tokens": _input_toks,
                     "output_tokens": _output_toks,
                     "model": _resolved_model,
+                    "provider": _resolved_provider,
                     "context_length": _context_length,
                 }
             
@@ -17317,6 +17385,7 @@ class GatewayRunner:
                 "input_tokens": _input_toks,
                 "output_tokens": _output_toks,
                 "model": _resolved_model,
+                "provider": _resolved_provider,
                 "context_length": _context_length,
                 "session_id": effective_session_id,
                 "response_previewed": result.get("response_previewed", False),
@@ -17760,10 +17829,11 @@ class GatewayRunner:
                     # Queued message after normal completion — deliver the first
                     # response before processing the queued follow-up.
                     # Skip if streaming already delivered it.
+                    STREAM_FLUSH_TIMEOUT = 10.0
                     _sc = stream_consumer_holder[0]
                     if _sc and stream_task:
                         try:
-                            await asyncio.wait_for(stream_task, timeout=5.0)
+                            await asyncio.wait_for(stream_task, timeout=STREAM_FLUSH_TIMEOUT)
                         except (asyncio.TimeoutError, asyncio.CancelledError):
                             stream_task.cancel()
                             try:
@@ -17884,6 +17954,7 @@ class GatewayRunner:
 
             # Wait for stream consumer to finish its final edit
             if stream_task:
+                STREAM_FLUSH_TIMEOUT = 10.0
                 # If the agent never created a stream consumer (e.g. non-
                 # streaming code path, or a test stub returning synchronously)
                 # there is nothing to flush — cancel immediately instead of
@@ -17902,7 +17973,7 @@ class GatewayRunner:
                         pass
                 else:
                     try:
-                        await asyncio.wait_for(stream_task, timeout=5.0)
+                        await asyncio.wait_for(stream_task, timeout=STREAM_FLUSH_TIMEOUT)
                     except (asyncio.TimeoutError, asyncio.CancelledError):
                         stream_task.cancel()
                         try:

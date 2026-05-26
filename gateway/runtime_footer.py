@@ -1,8 +1,8 @@
 """Gateway runtime-metadata footer.
 
-Renders a compact footer showing runtime state (model, context %, cwd) and
-appends it to the FINAL message of an agent turn when enabled.  Off by default
-to keep replies minimal.
+Renders a compact footer showing runtime state (model/provider, context %, cwd)
+and appends it to the FINAL message of an agent turn when enabled.  Off by
+default to keep replies minimal.
 
 Config (``~/.hermes/config.yaml``)::
 
@@ -54,6 +54,13 @@ def _model_short(model: Optional[str]) -> str:
     return model.rsplit("/", 1)[-1]
 
 
+def _provider_short(provider: Optional[str]) -> str:
+    """Compact provider label for the footer."""
+    if not provider:
+        return ""
+    return str(provider).strip()
+
+
 def resolve_footer_config(
     user_config: dict[str, Any] | None,
     platform_key: str | None = None,
@@ -94,6 +101,7 @@ def format_runtime_footer(
     model: Optional[str],
     context_tokens: int,
     context_length: Optional[int],
+    provider: Optional[str] = None,
     cwd: Optional[str] = None,
     fields: Iterable[str] = _DEFAULT_FIELDS,
 ) -> str:
@@ -103,11 +111,16 @@ def format_runtime_footer(
     partially-populated footer is better than a line with ``?%`` or empty slots.
     """
     parts: list[str] = []
-    for field in fields:
+    model_label = _model_short(model)
+    provider_label = _provider_short(provider)
+    field_list = [str(f) for f in fields]
+    for field in field_list:
         if field == "model":
-            m = _model_short(model)
-            if m:
-                parts.append(m)
+            if model_label:
+                parts.append(model_label)
+        elif field == "provider":
+            if provider_label:
+                parts.append(provider_label)
         elif field == "context_pct":
             if context_length and context_length > 0 and context_tokens >= 0:
                 pct = max(0, min(100, round((context_tokens / context_length) * 100)))
@@ -130,6 +143,7 @@ def build_footer_line(
     model: Optional[str],
     context_tokens: int,
     context_length: Optional[int],
+    provider: Optional[str] = None,
     cwd: Optional[str] = None,
 ) -> str:
     """Top-level entry point used by gateway/run.py.
@@ -143,6 +157,7 @@ def build_footer_line(
         return ""
     return format_runtime_footer(
         model=model,
+        provider=provider,
         context_tokens=context_tokens,
         context_length=context_length,
         cwd=cwd,

@@ -267,6 +267,29 @@ class TestBuildFromSessions:
         assert "Coaching Chat / topic 17585" in names
         assert "Coaching Chat / topic 17587" in names
 
+    def test_build_directory_includes_configured_telegram_home_topic_without_sessions(self, tmp_path):
+        from gateway.config import HomeChannel, Platform
+
+        config = SimpleNamespace(
+            get_home_channel=lambda platform: HomeChannel(
+                platform=Platform.TELEGRAM,
+                chat_id="-100555",
+                name="Ops Bridge",
+                thread_id="42",
+            ) if platform == Platform.TELEGRAM else None,
+        )
+        cache_file = tmp_path / "channel_directory.json"
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path)}), \
+             patch("gateway.channel_directory.DIRECTORY_PATH", cache_file), \
+             patch("gateway.channel_directory.load_gateway_config", return_value=config, create=True):
+            directory = asyncio.run(build_channel_directory({}))
+
+        telegram_entries = directory["platforms"]["telegram"]
+        assert {entry["id"] for entry in telegram_entries} == {"-100555:42"}
+        assert telegram_entries[0]["name"] == "Ops Bridge / topic 42"
+        assert telegram_entries[0]["type"] == "group"
+
 
 class TestFormatDirectoryForDisplay:
     def test_empty_directory(self, tmp_path):

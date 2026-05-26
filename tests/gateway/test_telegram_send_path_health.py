@@ -66,9 +66,8 @@ async def test_send_short_circuits_when_path_degraded():
 
 
 @pytest.mark.asyncio
-async def test_reconnect_storm_sets_and_heartbeat_clears_flag(monkeypatch):
-    """_handle_polling_network_error sets the flag; a successful heartbeat
-    probe in _verify_polling_after_reconnect clears it."""
+async def test_reconnect_storm_restores_send_path_by_heartbeat_or_immediate_probe(monkeypatch):
+    """Reconnect should recover the send path as soon as Telegram proves healthy."""
     adapter = _make_adapter()
     adapter._app = MagicMock()
     adapter._app.updater = MagicMock()
@@ -83,8 +82,33 @@ async def test_reconnect_storm_sets_and_heartbeat_clears_flag(monkeypatch):
     )
 
     await adapter._handle_polling_network_error(OSError("Bad Gateway"))
-    assert adapter._send_path_degraded is True
+    assert adapter._send_path_degraded is False
 
     with patch("gateway.platforms.telegram.asyncio.sleep", new_callable=AsyncMock):
         await adapter._verify_polling_after_reconnect()
     assert adapter._send_path_degraded is False
+
+
+@pytest.mark.asyncio
+async def test_send_returns_last_message_id_when_message_splits(monkeypatch):
+    """Split sends must anchor follow-up edits on the last visible chunk."""
+    adapter = _make_adapter()
+
+    monkeypatch.setattr(adapter, "MAX_MESSAGE_LENGTH", 10)
+    adapter.format_message = lambda content: content
+    adapter.truncate_message = lambda *args, **kwargs: ["chunk-1", "chunk-2"]
+
+    next_id = [100]
+
+    async def _fake_send_message(**kwargs):
+        next_id[0] += 1
+        return MagicMock(message_id=next_id[0])
+
+    assert adapter._bot is not None
+    adapter._bot.send_message = AsyncMock(side_effect=_fake_send_message)
+
+    result = await adapter.send("123", "hello world")
+
+    assert result.success is True
+    assert result.raw_response["message_ids"] == ["101", "102"]
+    assert result.message_id == "102"

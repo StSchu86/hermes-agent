@@ -130,6 +130,42 @@ def estimate_request_context_tokens(api_payload: Any) -> int:
 
 
 
+def _codex_ttfb_timeout_seconds(api_kwargs: dict) -> float:
+    """Return the Codex time-to-first-byte watchdog threshold.
+
+    The default 45s cutoff is good for small/medium requests where a silent
+    Codex stream usually means a stuck backend connection.  For large contexts,
+    especially delegated review turns with tens of thousands of tokens, the
+    backend can legitimately spend longer than 45s before the first event.  In
+    that default case, scale the cutoff with estimated context size while still
+    keeping a hard upper bound so genuine hangs retry promptly.  An explicit
+    HERMES_CODEX_TTFB_TIMEOUT_SECONDS value always wins, including 0=disabled.
+    """
+    raw = os.getenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS")
+    explicit = raw is not None
+    try:
+        timeout = float(raw if raw is not None else "45")
+    except (TypeError, ValueError):
+        timeout = 45.0
+        explicit = False
+
+    if timeout <= 0:
+        return timeout
+    if explicit:
+        return timeout
+
+    context_tokens = estimate_request_context_tokens(api_kwargs)
+    if context_tokens <= 24_000:
+        return timeout
+
+    # Add ~2s per 1k tokens above 24k.  Examples from live logs:
+    # 28k -> ~53s, 34k -> ~65s, 58k -> ~113s.  Cap at 180s so a truly
+    # silent Codex stream still reconnects well before the stale-call timeout.
+    scaled = 45.0 + ((context_tokens - 24_000) / 1000.0 * 2.0)
+    return min(180.0, max(timeout, scaled))
+
+
+
 def interruptible_api_call(agent, api_kwargs: dict):
     """
     Run the API call in a background thread so the main conversation loop
@@ -273,8 +309,8 @@ def interruptible_api_call(agent, api_kwargs: dict):
     # Operators can tune via HERMES_CODEX_TTFB_TIMEOUT_SECONDS (0 disables).
     _ttfb_enabled = agent.api_mode == "codex_responses"
     try:
-        _ttfb_timeout = float(os.getenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "45"))
-    except (TypeError, ValueError):
+        _ttfb_timeout = _codex_ttfb_timeout_seconds(api_kwargs)
+    except Exception:
         _ttfb_timeout = 45.0
     if _ttfb_timeout <= 0:
         _ttfb_enabled = False

@@ -473,3 +473,32 @@ async def test_reconnect_schedules_heartbeat_probe_on_success():
             await t
         except (asyncio.CancelledError, Exception):
             pass
+
+
+@pytest.mark.asyncio
+async def test_reconnect_clears_send_path_degraded_immediately_when_probe_succeeds():
+    """A successful reconnect should restore direct sends immediately.
+
+    Regression for the post-reconnect "connected but silent for ~60s" window:
+    `_handle_polling_network_error()` used to leave `_send_path_degraded`
+    true until the deferred heartbeat probe ran a minute later.
+    """
+    adapter = _make_adapter()
+
+    mock_updater = MagicMock()
+    mock_updater.running = True
+    mock_updater.stop = AsyncMock()
+    mock_updater.start_polling = AsyncMock()
+
+    mock_app = MagicMock()
+    mock_app.updater = mock_updater
+    mock_app.bot.get_me = AsyncMock(return_value=MagicMock())
+    adapter._app = mock_app
+
+    adapter._verify_polling_after_reconnect = AsyncMock(return_value=None)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await adapter._handle_polling_network_error(Exception("Bad Gateway"))
+
+    assert adapter._send_path_degraded is False
+    mock_app.bot.get_me.assert_awaited_once()

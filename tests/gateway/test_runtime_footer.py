@@ -137,6 +137,17 @@ def test_format_footer_custom_field_order():
     assert out == "50% · gpt-5.4"
 
 
+def test_format_footer_can_include_provider():
+    out = format_runtime_footer(
+        model="openai/gpt-5.5",
+        provider="openai-codex",
+        context_tokens=50,
+        context_length=100,
+        fields=("model", "provider"),
+    )
+    assert out == "gpt-5.5 · openai-codex"
+
+
 def test_format_footer_unknown_field_silently_ignored():
     out = format_runtime_footer(
         model="openai/gpt-5.4",

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -354,14 +354,13 @@ async def test_send_restart_notification_delivers_and_cleans_up(tmp_path, monkey
     runner, adapter = make_restart_runner()
     adapter.send = AsyncMock()
 
-    delivered_target = await runner._send_restart_notification()
+    with patch("gateway.channel_directory.load_directory", return_value={"updated_at": None, "platforms": {"telegram": []}}):
+        delivered_target = await runner._send_restart_notification()
 
     assert delivered_target == ("telegram", "42", None)
-    adapter.send.assert_called_once()
-    call_args = adapter.send.call_args
-    assert call_args[0][0] == "42"  # chat_id
-    assert "restarted" in call_args[0][1].lower()
-    assert call_args[1].get("metadata") is None  # no thread
+    adapter.send.assert_awaited_once_with(
+        "42", "♻ Gateway restarted successfully. Your session continues.", metadata=None
+    )
     assert not notify_path.exists()
 
 
@@ -380,11 +379,15 @@ async def test_send_restart_notification_with_thread(tmp_path, monkeypatch):
     runner, adapter = make_restart_runner()
     adapter.send = AsyncMock()
 
-    delivered_target = await runner._send_restart_notification()
+    with patch("gateway.channel_directory.load_directory", return_value={"updated_at": None, "platforms": {"telegram": []}}):
+        delivered_target = await runner._send_restart_notification()
 
     assert delivered_target == ("telegram", "99", "topic_7")
-    call_args = adapter.send.call_args
-    assert call_args[1]["metadata"] == {"thread_id": "topic_7"}
+    adapter.send.assert_awaited_once_with(
+        "99",
+        "♻ Gateway restarted successfully. Your session continues.",
+        metadata={"thread_id": "topic_7"},
+    )
     assert not notify_path.exists()
 
 
@@ -470,7 +473,8 @@ async def test_send_restart_notification_logs_warning_on_sendresult_failure(
         return_value=SendResult(success=False, error="Chat not found"),
     )
 
-    with caplog.at_level("DEBUG", logger="gateway.run"):
+    with patch("gateway.channel_directory.load_directory", return_value={"updated_at": None, "platforms": {"telegram": []}}), \
+         caplog.at_level("DEBUG", logger="gateway.run"):
         delivered_target = await runner._send_restart_notification()
 
     success_lines = [
@@ -494,6 +498,39 @@ async def test_send_restart_notification_logs_warning_on_sendresult_failure(
     )
     # Still cleans up.
     assert not notify_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_send_restart_notification_skips_unknown_stale_telegram_target(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+
+    notify_path = tmp_path / ".restart_notify.json"
+    notify_path.write_text(json.dumps({
+        "platform": "telegram",
+        "chat_id": "123456",
+    }))
+
+    runner, adapter = make_restart_runner()
+    runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
+        platform=Platform.TELEGRAM,
+        chat_id="8636877053",
+        name="Stefan",
+    )
+    adapter.send = AsyncMock()
+
+    with patch("gateway.channel_directory.load_directory", return_value={"updated_at": None, "platforms": {"telegram": []}}), \
+         caplog.at_level("DEBUG", logger="gateway.run"):
+        delivered_target = await runner._send_restart_notification()
+
+    assert delivered_target is None
+    adapter.send.assert_not_called()
+    assert not notify_path.exists()
+    assert any(
+        r.levelname == "WARNING" and "unknown/stale" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -590,7 +627,8 @@ async def test_send_restart_notification_logs_info_on_sendresult_success(
     runner, adapter = make_restart_runner()
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="m-1"))
 
-    with caplog.at_level("DEBUG", logger="gateway.run"):
+    with patch("gateway.channel_directory.load_directory", return_value={"updated_at": None, "platforms": {"telegram": []}}), \
+         caplog.at_level("DEBUG", logger="gateway.run"):
         delivered_target = await runner._send_restart_notification()
 
     success_lines = [

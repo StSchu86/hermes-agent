@@ -1987,17 +1987,9 @@ def delegate_task(
         )
     effective_max_iter = default_max_iter
 
-    # Resolve delegation credentials (provider:model pair).
-    # When delegation.provider is configured, this resolves the full credential
-    # bundle (base_url, api_key, api_mode) via the same runtime provider system
-    # used by CLI/gateway startup.  When unconfigured, returns None values so
-    # children inherit from the parent.
-    try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
-    except ValueError as exc:
-        return tool_error(str(exc))
-
-    # Normalize to task list
+    # Normalize to task list before resolving child runtimes.  Dynamic model
+    # routing needs each child's goal/context, while explicit delegation.*
+    # provider settings still pin all children to the configured runtime.
     max_children = _get_max_concurrent_children()
     recovered_tasks, tasks_error = _recover_tasks_from_json_string(tasks)
     if tasks_error:
@@ -2058,6 +2050,13 @@ def delegate_task(
             # Per-task role beats top-level; normalise again so unknown
             # per-task values warn and degrade to leaf uniformly.
             effective_role = _normalize_role(t.get("role") or top_role)
+            task_text = "\n\n".join(
+                part for part in (str(t.get("goal") or ""), str(t.get("context") or "")) if part
+            )
+            try:
+                creds = _resolve_delegation_credentials(cfg, parent_agent, task_text=task_text)
+            except ValueError as exc:
+                return tool_error(str(exc))
             child = _build_child_agent(
                 task_index=i,
                 goal=t["goal"],
@@ -2342,24 +2341,18 @@ def _resolve_child_credential_pool(effective_provider: Optional[str], parent_age
     return None
 
 
-def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
+def _resolve_delegation_credentials(cfg: dict, parent_agent, task_text: str | None = None) -> dict:
     """Resolve credentials for subagent delegation.
 
-    If ``delegation.base_url`` is configured, subagents use that direct
-    OpenAI-compatible endpoint. ``delegation.api_key`` overrides the key; when
-    omitted, ``api_key`` is returned as ``None`` so ``_build_child_agent``
-    inherits the parent agent's key (``effective_api_key = override_api_key or
-    parent_api_key``). This lets providers that store their key outside
-    ``OPENAI_API_KEY`` (e.g. ``MINIMAX_API_KEY``, ``DASHSCOPE_API_KEY``) work
-    without a duplicate config entry.
+    Explicit ``delegation.base_url`` or ``delegation.provider`` still wins and
+    pins every child to that configured endpoint/model.  Otherwise, when global
+    ``dynamic_model_routing.enabled`` is active, route each child from its own
+    goal/context text before it is constructed.  This keeps a complex parent
+    turn from forcing every delegated review/check onto the parent's gpt-5.5
+    runtime.
 
-    Otherwise, if ``delegation.provider`` is configured, the full credential
-    bundle (base_url, api_key, api_mode, provider) is resolved via the runtime
-    provider system — the same path used by CLI/gateway startup. This lets
-    subagents run on a completely different provider:model pair.
-
-    If neither base_url nor provider is configured, returns None values so the
-    child inherits everything from the parent agent.
+    If no dynamic route applies, returns None values so the child inherits
+    everything from the parent agent.
 
     Raises ValueError with a user-friendly message on credential failure.
     """
@@ -2416,7 +2409,38 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
         }
 
     if not configured_provider:
-        # No provider override — child inherits everything from parent
+        if not configured_model and task_text:
+            try:
+                from agent.dynamic_model_routing import select_dynamic_model_route
+                from hermes_cli.config import load_config
+                from hermes_cli.profiles import get_active_profile_name
+                from hermes_cli.runtime_provider import resolve_runtime_provider
+
+                full_cfg = load_config()
+                profile = str(get_active_profile_name() or os.getenv("HERMES_PROFILE") or "")
+                decision = select_dynamic_model_route(task_text, full_cfg, profile=profile)
+                if decision is not None and decision.provider and decision.model:
+                    runtime = resolve_runtime_provider(
+                        requested=decision.provider,
+                        target_model=decision.model,
+                    )
+                    return {
+                        "model": decision.model,
+                        "provider": (
+                            decision.provider
+                            if runtime.get("provider") == _RUNTIME_PROVIDER_CUSTOM
+                            else runtime.get("provider")
+                        ),
+                        "base_url": runtime.get("base_url"),
+                        "api_key": runtime.get("api_key") or None,
+                        "api_mode": runtime.get("api_mode"),
+                        "command": runtime.get("command"),
+                        "args": list(runtime.get("args") or []),
+                    }
+            except Exception as exc:
+                logger.debug("Dynamic delegation routing skipped: %s", exc)
+
+        # No provider override and no dynamic route — child inherits everything from parent
         return {
             "model": configured_model,
             "provider": None,

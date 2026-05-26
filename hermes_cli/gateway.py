@@ -954,9 +954,10 @@ def _recover_pending_systemd_restart(system: bool = False, previous_pid: int | N
     return False
 
 
-def _probe_launchd_service_running() -> bool:
+def _read_launchd_service_status() -> tuple[bool, int | None, str]:
+    """Return (loaded, pid, raw_output) for the current launchd gateway job."""
     if not get_launchd_plist_path().exists():
-        return False
+        return False, None, ""
     try:
         result = subprocess.run(
             ["launchctl", "list", get_launchd_label()],
@@ -965,8 +966,37 @@ def _probe_launchd_service_running() -> bool:
             timeout=10,
         )
     except subprocess.TimeoutExpired:
-        return False
-    return result.returncode == 0
+        return False, None, ""
+
+    raw_output = result.stdout or ""
+    if result.returncode != 0:
+        return False, None, raw_output
+
+    label = get_launchd_label()
+    pid: int | None = None
+    for line in raw_output.strip().splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == label:
+            try:
+                parsed_pid = int(parts[0])
+            except ValueError:
+                parsed_pid = 0
+            pid = parsed_pid if parsed_pid > 0 else None
+            break
+        stripped = line.strip()
+        if stripped.startswith('"PID"') and '=' in stripped:
+            try:
+                value = stripped.split('=', 1)[1].strip().rstrip(';').strip()
+                parsed_pid = int(value)
+            except ValueError:
+                parsed_pid = 0
+            pid = parsed_pid if parsed_pid > 0 else None
+    return True, pid, raw_output
+
+
+def _probe_launchd_service_running() -> bool:
+    loaded, pid, _raw_output = _read_launchd_service_status()
+    return loaded and pid is not None
 
 
 def get_gateway_runtime_snapshot(system: bool = False) -> GatewayRuntimeSnapshot:
@@ -3082,19 +3112,7 @@ def launchd_restart():
 
 def launchd_status(deep: bool = False):
     plist_path = get_launchd_plist_path()
-    label = get_launchd_label()
-    try:
-        result = subprocess.run(
-            ["launchctl", "list", label],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        loaded = result.returncode == 0
-        loaded_output = result.stdout
-    except subprocess.TimeoutExpired:
-        loaded = False
-        loaded_output = ""
+    loaded, launchd_pid, loaded_output = _read_launchd_service_status()
 
     print(f"Launchd plist: {plist_path}")
     if launchd_plist_is_current():
@@ -3104,13 +3122,25 @@ def launchd_status(deep: bool = False):
         print("  Run: hermes gateway start")
 
     if loaded:
-        print("✓ Gateway service is loaded")
+        if launchd_pid is not None:
+            print(f"✓ Gateway service is loaded (PID {launchd_pid})")
+        else:
+            print("⚠ Gateway service is loaded but has no live PID")
+            print("  launchd still knows the job, but no running gateway process is registered.")
+            print("  Run: hermes gateway restart")
         print(loaded_output)
     else:
         print("✗ Gateway service is not loaded")
         print("  Service definition exists locally but launchd has not loaded it.")
         print("  Run: hermes gateway start")
-    
+
+    runtime_lines = _runtime_health_lines()
+    if runtime_lines:
+        print()
+        print("Recent gateway health:")
+        for line in runtime_lines:
+            print(f"  {line}")
+
     if deep:
         log_file = get_hermes_home() / "logs" / "gateway.log"
         if log_file.exists():

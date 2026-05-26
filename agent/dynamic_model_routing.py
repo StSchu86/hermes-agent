@@ -150,10 +150,21 @@ def classify_message_tier(message: str, *, profile: str = "") -> str:
     # Long inputs are expensive already; do not escalate by length alone unless
     # the user asks for judgement, decisions, implementation, or risk handling.
     decision_intent = re.search(
-        r"\b(soll|entscheide|entscheidung|empfehlung|priorisier|bewerte|strategie|risiko)\b",
+        r"\b(soll|entscheide|entscheidung|empfehlung|priorisier|bewerte|strategie|risiko|lohnt|mehrpreis|preis[- ]?leistung|upgrade)\b",
         lower,
         re.IGNORECASE,
     )
+    cost_tradeoff_intent = re.search(
+        r"\b(lohnt|mehrpreis|preis[- ]?leistung|upgrade|abo|subscription|tarif)\b",
+        lower,
+        re.IGNORECASE,
+    ) and re.search(
+        r"\b(gpt|chatgpt|modell|model|pro|plus|hermes|codex|openai)\b",
+        lower,
+        re.IGNORECASE,
+    )
+    if cost_tradeoff_intent:
+        return "complex"
     if (word_count >= 160 or len(text) >= 1200) and decision_intent:
         return "complex"
     if word_count >= 90 or len(text) >= 650:

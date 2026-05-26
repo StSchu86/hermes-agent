@@ -42,6 +42,16 @@ def test_classifier_quality_edge_cases_request_uses_complex_tier():
     )
 
 
+def test_classifier_model_upgrade_value_question_uses_complex_tier():
+    assert (
+        classify_message_tier(
+            "Ist der Mehrpreis von GPT Pro für meine Hermes Usecases sinnvoll oder lohnt sich Plus mehr?",
+            profile="default",
+        )
+        == "complex"
+    )
+
+
 def test_classifier_long_paste_without_decision_stays_standard():
     long_text = "Bitte fasse diesen Text zusammen: " + ("Absatz mit Kontext. " * 80)
 

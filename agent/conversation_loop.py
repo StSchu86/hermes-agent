@@ -2376,10 +2376,24 @@ def run_conversation(
                 _base = getattr(agent, "base_url", "unknown")
                 _model = getattr(agent, "model", "unknown")
                 _status_code_str = f" [HTTP {status_code}]" if status_code else ""
-                agent._vprint(f"{agent.log_prefix}⚠️  API call failed (attempt {retry_count}/{max_retries}): {error_type}{_status_code_str}", force=True)
-                agent._vprint(f"{agent.log_prefix}   🔌 Provider: {_provider}  Model: {_model}", force=True)
-                agent._vprint(f"{agent.log_prefix}   🌐 Endpoint: {_base}", force=True)
-                agent._vprint(f"{agent.log_prefix}   📝 Error: {_error_summary}", force=True)
+                _is_codex_ttfb_timeout = (
+                    agent.api_mode == "codex_responses"
+                    and isinstance(api_error, TimeoutError)
+                    and "Codex stream produced no bytes" in str(api_error)
+                )
+                if _is_codex_ttfb_timeout:
+                    # The watchdog already emitted the operator-facing status.
+                    # Do not add a scary generic "APIConnectionError"-style
+                    # block for an expected internal reconnect path.
+                    agent._vprint(
+                        f"{agent.log_prefix}🔁 Codex stream was silent before first byte; retrying with a fresh connection.",
+                        force=True,
+                    )
+                else:
+                    agent._vprint(f"{agent.log_prefix}⚠️  API call failed (attempt {retry_count}/{max_retries}): {error_type}{_status_code_str}", force=True)
+                    agent._vprint(f"{agent.log_prefix}   🔌 Provider: {_provider}  Model: {_model}", force=True)
+                    agent._vprint(f"{agent.log_prefix}   🌐 Endpoint: {_base}", force=True)
+                    agent._vprint(f"{agent.log_prefix}   📝 Error: {_error_summary}", force=True)
                 if status_code and status_code < 500:
                     _err_body = getattr(api_error, "body", None)
                     _err_body_str = str(_err_body)[:300] if _err_body else None

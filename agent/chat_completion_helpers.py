@@ -180,7 +180,13 @@ def interruptible_api_call(agent, api_kwargs: dict):
     the main retry loop can try again with backoff / credential rotation /
     provider fallback.
     """
-    result = {"response": None, "error": None}
+    result: dict[str, Any] = {"response": None, "error": None}
+    # Set by watchdogs before deliberately aborting the HTTP client.  Closing
+    # the socket commonly makes the worker raise a provider/SDK transport error
+    # (for Codex: APIConnectionError("Connection error.")); that error is a
+    # side effect of our abort, not the root cause.  Preserve the watchdog error
+    # so the outer retry loop reports and classifies the real failure mode.
+    forced_error: dict[str, Optional[Exception]] = {"error": None}
     request_client_holder = {"client": None, "owner_tid": None}
     request_client_lock = threading.Lock()
 
@@ -280,7 +286,12 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 )
                 result["response"] = request_client.chat.completions.create(**api_kwargs)
         except Exception as e:
-            result["error"] = e
+            # If the main thread deliberately aborted this request because a
+            # watchdog fired, do not let the SDK's socket-close side effect
+            # (usually APIConnectionError("Connection error.")) mask the real
+            # reason.  The caller needs to see the watchdog error so logs and
+            # retry handling point at the actual silent-hang condition.
+            result["error"] = forced_error["error"] or e
         finally:
             _close_request_client_once("request_complete")
 
@@ -361,6 +372,11 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 f"(codex stream, model: {api_kwargs.get('model', 'unknown')}). "
                 f"Reconnecting."
             )
+            timeout_error = TimeoutError(
+                f"Codex stream produced no bytes within {int(_elapsed)}s "
+                f"(TTFB threshold: {int(_ttfb_timeout)}s)"
+            )
+            forced_error["error"] = timeout_error
             try:
                 _close_request_client_once("codex_ttfb_kill")
             except Exception:
@@ -368,13 +384,12 @@ def interruptible_api_call(agent, api_kwargs: dict):
             agent._touch_activity(
                 f"codex stream killed after {int(_elapsed)}s with no first byte"
             )
-            # Wait briefly for the worker to notice the closed connection.
+            # Wait briefly for the worker to notice the closed connection.  If
+            # it reports an SDK transport error caused by our abort, the _call
+            # exception handler preserves forced_error instead.
             t.join(timeout=2.0)
             if result["error"] is None and result["response"] is None:
-                result["error"] = TimeoutError(
-                    f"Codex stream produced no bytes within {int(_elapsed)}s "
-                    f"(TTFB threshold: {int(_ttfb_timeout)}s)"
-                )
+                result["error"] = timeout_error
             break
 
         # Stale-call detector: kill the connection if no response
